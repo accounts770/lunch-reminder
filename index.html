@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#141012">
+<title>Lunch reminder</title>
+<style>
+  :root { --red:#A8191F; --redb:#C8262C; --gold:#E0B04A; --goldd:#3a2a08; --ink:#F3ECE2; --muted:#B8A892; --line:#3a2a2c; --card:#1f1719; --bg:#141012; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--ink); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; font-size:17px; -webkit-tap-highlight-color:transparent; }
+  #app { max-width:440px; margin:0 auto; padding:18px 16px 40px; }
+  button { font:inherit; min-width:0; min-height:50px; border-radius:10px; cursor:pointer; white-space:nowrap; }
+  .off { background:var(--card); color:var(--ink); border:1px solid #4a3436; }
+  .on { background:var(--gold); color:var(--goldd); border:1px solid var(--gold); font-weight:600; }
+  .solid { width:100%; background:var(--red); color:var(--ink); border:1px solid var(--redb); font-weight:600; font-size:18px; min-height:56px; }
+  .grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .grid4 { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+  .list { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }
+  .time { display:flex; justify-content:space-between; align-items:center; padding:0 16px; width:100%; }
+  .time b { font-weight:600; }
+  .time span.n { font-size:15px; opacity:.85; }
+  .w100 { width:100%; }
+  .h { font-size:20px; font-weight:600; color:var(--gold); margin:24px 0 10px; }
+  .q { margin:16px 0 10px; }
+  .hint { font-size:15px; color:var(--muted); margin-top:8px; }
+  .box { margin-top:12px; padding:13px 15px; border-radius:10px; line-height:1.5; background:var(--card); border:1px solid var(--line); }
+  .box.ok { background:#2b2410; color:var(--gold); border-color:#6b5520; }
+  .box.err { background:#3b1214; color:#F2A3A3; border-color:var(--red); }
+  .box b { color:var(--gold); font-weight:600; }
+  .rule { border-top:1px solid var(--line); margin-top:22px; }
+  .top { display:flex; justify-content:space-between; align-items:center; padding-bottom:12px; border-bottom:2px solid var(--red); }
+  .top .t { font-size:22px; font-weight:600; }
+  .status { font-size:15px; color:var(--gold); }
+  .status.bad { color:#F2A3A3; }
+  .sub { font-size:16px; color:var(--muted); }
+  .center { text-align:center; }
+  .link { background:none; border:none; color:var(--muted); text-decoration:underline; min-height:44px; width:100%; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+// ---- Bluetooth IDs (must match the truck unit's code) ----
+const SVC = 'a7c1e000-4d2f-4b8a-9c3e-1f2a3b4c5d60';
+const RX  = 'a7c1e001-4d2f-4b8a-9c3e-1f2a3b4c5d60';
+const TX  = 'a7c1e002-4d2f-4b8a-9c3e-1f2a3b4c5d60';
+const LOW_BATTERY_MV = 2600;
+
+const DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+const BLOCKS = [['4–7 AM','Early morning'],['7–10 AM','Morning'],['10 AM–1 PM','Midday'],['1–4 PM','Afternoon'],['4–7 PM','Evening'],['7–10 PM','Night'],['10 PM–1 AM','Late night'],['1–4 AM','Overnight']];
+
+let demo = new URLSearchParams(location.search).has('demo');
+let rxChar = null, txChar = null, device = null;
+let screen = 'connect', connecting = false, connectError = '';
+let cfg = { days:[1,1,1,1,1,0,0], blocks:[0,1,0,0,0,0,0,0], vol:20, off:0, tom:0, tomOff:0, tomBlocks:[0,0,0,0,0,0,0,0], pause:0 };
+let battery = 0, saved = false, err = false, terr = false, ask = false, busy = false, msg = '';
+let draft = null; // tomorrow-screen working copy
+let pauseDraft = 0, perr = false;
+
+// ---- dates: the "shift day" starts at 4 AM, same rule as the truck unit ----
+function shiftDate(offsetDays) {
+  const d = new Date(Date.now() - 4*3600*1000);
+  d.setDate(d.getDate() + (offsetDays || 0));
+  return d.getFullYear()*10000 + (d.getMonth()+1)*100 + d.getDate();
+}
+const isOffToday = () => cfg.off === shiftDate(0);
+const tomorrowSet = () => cfg.tom === shiftDate(1);
+const isPaused = () => cfg.pause > shiftDate(0);
+function ymdToDate(n) { return new Date(Math.floor(n/10000), Math.floor(n/100)%100 - 1, n%100); }
+function niceDate(n) { return ymdToDate(n).toLocaleDateString('en-US', { weekday:'short', month:'short', day:'numeric' }); }
+function inputToYmd(v) { const [y,m,d] = v.split('-').map(Number); return y*10000 + m*100 + d; }
+function ymdToInput(n) { const p = x => String(x).padStart(2,'0'); return `${Math.floor(n/10000)}-${p(Math.floor(n/100)%100)}-${p(n%100)}`; }
+
+// ---- settings text, shared with the truck unit ----
+const bits = a => a.map(x => x ? '1' : '0').join('');
+const unbits = (s, n) => Array.from({length:n}, (_, i) => s[i] === '1' ? 1 : 0);
+function toText() {
+  return `D=${bits(cfg.days)};B=${bits(cfg.blocks)};V=${cfg.vol};O=${cfg.off};T=${cfg.tom};X=${cfg.tomOff};Y=${bits(cfg.tomBlocks)};P=${cfg.pause}`;
+}
+function fromText(t) {
+  const [settings, status] = t.split('|');
+  for (const part of (settings || '').split(';')) {
+    const [k, v] = part.split('=');
+    if (k === 'D') cfg.days = unbits(v, 7);
+    else if (k === 'B') cfg.blocks = unbits(v, 8);
+    else if (k === 'V') cfg.vol = parseInt(v) || 0;
+    else if (k === 'O') cfg.off = parseInt(v) || 0;
+    else if (k === 'T') cfg.tom = parseInt(v) || 0;
+    else if (k === 'X') cfg.tomOff = parseInt(v) || 0;
+    else if (k === 'Y') cfg.tomBlocks = unbits(v, 8);
+    else if (k === 'P') cfg.pause = parseInt(v) || 0;
+  }
+  for (const part of (status || '').split(';')) {
+    const [k, v] = part.split('=');
+    if (k === 'M') battery = parseInt(v) || 0;
+  }
+}
+
+// ---- Bluetooth ----
+async function send(text) {
+  if (demo) return;
+  if (!rxChar) throw new Error('Not connected');
+  await rxChar.writeValueWithResponse(new TextEncoder().encode(text));
+}
+async function readStatus() {
+  if (demo || !txChar) return;
+  const v = await txChar.readValue();
+  fromText(new TextDecoder().decode(v));
+}
+async function connect() {
+  connectError = ''; connecting = true; draw();
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+    device.addEventListener('gattserverdisconnected', () => { rxChar = txChar = null; screen = 'connect'; connectError = 'The truck unit disconnected. Turn the truck on and tap Connect again.'; draw(); });
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    rxChar = await svc.getCharacteristic(RX);
+    txChar = await svc.getCharacteristic(TX);
+    await send('SYNC=' + Math.floor(Date.now()/1000));
+    await readStatus();
+    screen = 'main';
+  } catch (e) {
+    if (e && e.name !== 'NotFoundError') connectError = "Couldn't connect. Make sure the truck is on, then try again.";
+  }
+  connecting = false; draw();
+}
+async function saveAll(okText) {
+  busy = true; msg = ''; draw();
+  try { await send('SET=' + toText()); await readStatus(); msg = okText || ''; return true; }
+  catch (e) { msg = "Couldn't save. Make sure the truck is on and try again."; return false; }
+  finally { busy = false; draw(); }
+}
+
+// ---- drawing helpers ----
+const app = document.getElementById('app');
+function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
+function btn(html, cls, fn) { const b = el('button', cls, html); b.onclick = fn; return b; }
+const check = '✓ ';
+function header() {
+  const h = el('div', 'top');
+  h.appendChild(el('span', 't', 'Lunch reminder'));
+  if (screen !== 'connect') h.appendChild(el('span', 'status', demo ? 'Demo' : '● Connected'));
+  app.appendChild(h);
+}
+function timeList(arr, disabled, onTap) {
+  const w = el('div', 'list');
+  BLOCKS.forEach((x, i) => {
+    const sel = arr[i] && !disabled;
+    const b = btn(`<b>${sel ? check : ''}${x[0]}</b><span class="n">${x[1]}</span>`, (sel ? 'on' : 'off') + ' time', () => { if (!disabled) { arr[i] = arr[i] ? 0 : 1; onTap(); draw(); } });
+    if (disabled) b.style.opacity = '.4';
+    w.appendChild(b);
+  });
+  return w;
+}
+const pickedDays = () => DAYS.filter((_, i) => cfg.days[i]);
+const pickedTimes = a => BLOCKS.filter((_, i) => a[i]).map(x => x[0]);
+
+// ---- screens ----
+function drawConnect() {
+  app.appendChild(el('div', 'h', 'Connect to the truck'));
+  app.appendChild(el('div', 'sub', 'Turn the truck on first, then tap Connect.'));
+  if (!navigator.bluetooth) {
+    app.appendChild(el('div', 'box err', 'This page needs Chrome on an Android phone. If it opened in another browser, open it in Chrome instead.'));
+  } else {
+    const c = btn(connecting ? 'Connecting…' : 'Connect', 'solid', connect);
+    c.style.marginTop = '18px';
+    app.appendChild(c);
+  }
+  if (connectError) app.appendChild(el('div', 'box err', connectError));
+  app.appendChild(btn('Try the demo', 'link', () => { demo = true; screen = 'main'; draw(); }));
+}
+
+function drawMain() {
+  if (battery > 0 && battery < LOW_BATTERY_MV) app.appendChild(el('div', 'box err', 'The lunchbox tag battery is low. Replace it with a CR2477 coin cell.'));
+
+  if (isPaused()) {
+    const b = el('div', 'box ok', `<div style="font-weight:600">Reminders paused</div><div style="font-size:16px;color:var(--muted)">Back to work ${niceDate(cfg.pause)}. They turn back on by themselves that morning.</div>`);
+    const u = btn('Turn them back on now', 'off w100', async () => { cfg.pause = 0; await saveAll(); });
+    u.style.marginTop = '10px'; b.appendChild(u); app.appendChild(b);
+  } else if (isOffToday()) {
+    const b = el('div', 'box ok', '<div style="font-weight:600">No reminder today</div><div style="font-size:16px;color:var(--muted)">It turns back on by itself tomorrow.</div>');
+    const u = btn('Turn it back on', 'off w100', async () => { cfg.off = 0; await saveAll(); });
+    u.style.marginTop = '10px'; b.appendChild(u); app.appendChild(b);
+  } else if (ask) {
+    const b = el('div', 'box', '<div style="font-weight:600">Turn off today\'s reminder?</div><div style="font-size:16px;color:var(--muted)">Only if you\'re not working today.</div>');
+    const g = el('div', 'grid2'); g.style.marginTop = '10px';
+    g.appendChild(btn('Cancel', 'off w100', () => { ask = false; draw(); }));
+    g.appendChild(btn("Yes, I'm off today", 'on w100', async () => { ask = false; cfg.off = shiftDate(0); await saveAll(); }));
+    b.appendChild(g); app.appendChild(b);
+  }
+
+  const r = el('div', 'grid2'); r.style.marginTop = '14px';
+  if (!isPaused()) {
+  if (!isOffToday() && !ask) r.appendChild(btn('Day off today', 'off w100', () => { ask = true; draw(); }));
+  const tb = btn(tomorrowSet() ? check + 'Tomorrow set' : 'Change tomorrow', (tomorrowSet() ? 'on' : 'off') + ' w100', () => {
+    draft = tomorrowSet() ? { off: cfg.tomOff, blocks: cfg.tomBlocks.slice() } : { off: 0, blocks: [0,0,0,0,0,0,0,0] };
+    terr = false; screen = 'tomorrow'; draw();
+  });
+  if (isOffToday() || ask) tb.style.gridColumn = '1 / -1';
+  r.appendChild(tb);
+  const po = btn('Taking time off', 'off w100', () => { pauseDraft = 0; perr = false; screen = 'pause'; draw(); });
+  po.style.gridColumn = '1 / -1'; r.appendChild(po);
+  }
+  app.appendChild(r);
+  if (!isPaused() && tomorrowSet()) app.appendChild(el('div', 'hint', 'Tomorrow: ' + (cfg.tomOff ? 'day off' : pickedTimes(cfg.tomBlocks).join(' or '))));
+
+  app.appendChild(el('div', 'rule'));
+  app.appendChild(el('div', 'h', 'Your work schedule'));
+  app.appendChild(el('div', 'q', 'Which days do you work?'));
+  const dg = el('div', 'grid4');
+  DAYS.forEach((d, i) => dg.appendChild(btn((cfg.days[i] ? check : '') + d, (cfg.days[i] ? 'on' : 'off') + ' w100', () => { cfg.days[i] = cfg.days[i] ? 0 : 1; saved = false; err = false; draw(); })));
+  app.appendChild(dg);
+  app.appendChild(el('div', 'q', 'What time do you leave for work?'));
+  app.appendChild(timeList(cfg.blocks, false, () => { saved = false; err = false; }));
+  app.appendChild(el('div', 'hint', 'Not sure? Pick two in a row.'));
+
+  const ds = pickedDays(), ts = pickedTimes(cfg.blocks), ok = ds.length && ts.length;
+  if (ok) app.appendChild(el('div', 'box', `You'll get a reminder on <b>${ds.join(', ')}</b> if you leave between <b>${ts.join(' or ')}</b> without your lunch.`));
+  else if (err) app.appendChild(el('div', 'box err', 'Pick at least one day and one time, then tap Save.'));
+  const sv = btn(busy ? 'Saving…' : (saved ? check + 'Saved' : 'Save schedule'), 'solid', async () => {
+    if (!ok) { err = true; draw(); return; }
+    saved = await saveAll(); draw();
+  });
+  sv.style.marginTop = '12px'; app.appendChild(sv);
+  if (msg) app.appendChild(el('div', 'box err', msg));
+
+  app.appendChild(el('div', 'rule'));
+  app.appendChild(el('div', 'h', 'Sound'));
+  const sr = el('div'); sr.style.cssText = 'display:grid;grid-template-columns:56px minmax(0,1fr) 56px;gap:8px;align-items:center';
+  sr.appendChild(btn('−', 'off', async () => { cfg.vol = Math.max(0, cfg.vol - 2); draw(); await saveAll(); }));
+  sr.appendChild(el('div', 'center', 'Volume ' + cfg.vol));
+  sr.appendChild(btn('+', 'off', async () => { cfg.vol = Math.min(30, cfg.vol + 2); draw(); await saveAll(); }));
+  app.appendChild(sr);
+  const t = btn('▶ Play my reminder', 'off w100', async () => { try { await send('TEST'); } catch (e) { msg = "Couldn't reach the truck unit."; draw(); } });
+  t.style.marginTop = '8px'; app.appendChild(t);
+}
+
+function drawTomorrow() {
+  const back = btn('← Back', 'off', () => { screen = 'main'; draw(); });
+  back.style.cssText = 'margin-top:16px;padding:0 18px'; app.appendChild(back);
+  app.appendChild(el('div', 'h', 'Just for tomorrow'));
+  app.appendChild(el('div', 'sub', 'Your regular schedule comes back after.'));
+  const o = btn((draft.off ? check : '') + "I'm off tomorrow", (draft.off ? 'on' : 'off') + ' w100', () => { draft.off = draft.off ? 0 : 1; terr = false; draw(); });
+  o.style.marginTop = '14px'; app.appendChild(o);
+  app.appendChild(el('div', 'q', 'Or: what time do you leave tomorrow?'));
+  app.appendChild(timeList(draft.blocks, draft.off, () => { terr = false; }));
+  const ts = pickedTimes(draft.blocks), ok = draft.off || ts.length;
+  if (ok) app.appendChild(el('div', 'box', draft.off ? 'No reminder tomorrow.' : `Tomorrow only, you'll get a reminder if you leave between <b>${ts.join(' or ')}</b> without your lunch.`));
+  else if (terr) app.appendChild(el('div', 'box err', "Pick a time, or tap I'm off tomorrow."));
+  const s = btn(busy ? 'Saving…' : 'Save for tomorrow', 'solid', async () => {
+    if (!ok) { terr = true; draw(); return; }
+    cfg.tom = shiftDate(1); cfg.tomOff = draft.off; cfg.tomBlocks = draft.blocks.slice();
+    if (await saveAll()) { screen = 'main'; draw(); }
+  });
+  s.style.marginTop = '12px'; app.appendChild(s);
+  if (tomorrowSet()) app.appendChild(btn('Use my regular schedule tomorrow', 'link', async () => { cfg.tom = 0; cfg.tomOff = 0; cfg.tomBlocks = [0,0,0,0,0,0,0,0]; if (await saveAll()) { screen = 'main'; draw(); } }));
+  if (msg) app.appendChild(el('div', 'box err', msg));
+}
+
+let lastScreen = '';
+function drawPause() {
+  const back = btn('← Back', 'off', () => { screen = 'main'; draw(); });
+  back.style.cssText = 'margin-top:16px;padding:0 18px'; app.appendChild(back);
+  app.appendChild(el('div', 'h', 'Taking time off'));
+  app.appendChild(el('div', 'sub', 'Reminders stay off until the day you go back to work.'));
+  app.appendChild(el('div', 'q', 'When are you back at work?'));
+  const g = el('div', 'grid2');
+  [[7,'In 1 week'],[14,'In 2 weeks']].forEach(([n, label]) => {
+    const target = shiftDate(n);
+    g.appendChild(btn((pauseDraft === target ? check : '') + label, (pauseDraft === target ? 'on' : 'off') + ' w100', () => { pauseDraft = target; perr = false; draw(); }));
+  });
+  app.appendChild(g);
+  app.appendChild(el('div', 'q', 'Or pick the day on the calendar:'));
+  const d = document.createElement('input');
+  d.type = 'date'; d.min = ymdToInput(shiftDate(1));
+  if (pauseDraft) d.value = ymdToInput(pauseDraft);
+  d.style.cssText = 'width:100%;min-height:52px;border-radius:10px;font:inherit;font-size:18px;padding:0 14px;background:var(--card);color:var(--ink);border:1px solid ' + (pauseDraft ? 'var(--gold)' : '#4a3436') + ';color-scheme:dark';
+  d.onchange = () => { pauseDraft = d.value ? inputToYmd(d.value) : 0; perr = false; draw(); };
+  app.appendChild(d);
+  const ok = pauseDraft > shiftDate(0);
+  if (ok) app.appendChild(el('div', 'box', `No reminders until you're back on <b>${niceDate(pauseDraft)}</b>. They turn back on by themselves that morning.`));
+  else if (perr) app.appendChild(el('div', 'box err', 'Pick the day you go back to work.'));
+  const s = btn(busy ? 'Saving…' : 'Pause reminders', 'solid', async () => {
+    if (!ok) { perr = true; draw(); return; }
+    cfg.pause = pauseDraft;
+    if (await saveAll()) { screen = 'main'; draw(); }
+  });
+  s.style.marginTop = '12px'; app.appendChild(s);
+  if (msg) app.appendChild(el('div', 'box err', msg));
+}
+
+function draw() {
+  if (screen !== lastScreen) { window.scrollTo(0, 0); lastScreen = screen; }
+  app.innerHTML = '';
+  header();
+  if (screen === 'connect') drawConnect();
+  else if (screen === 'tomorrow') drawTomorrow();
+  else if (screen === 'pause') drawPause();
+  else drawMain();
+}
+if (demo) screen = 'main';
+draw();
+</script>
+</body>
+</html>
